@@ -1,0 +1,13 @@
+# Entornos virtuales y cachés de Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Artefactos generados en tiempo de ejecución
+mlruns/
+artifacts/*
+!artifacts/.gitkeep
+*.db
+*.sqlite
