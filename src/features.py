@@ -22,7 +22,11 @@ def _fetch_chart_direct(symbol: str, period: str = "5d", interval: str = "1m") -
     resp = requests.get(url, params=params, headers=headers, timeout=15)
     resp.raise_for_status()
 
-    payload = resp.json()["chart"]["result"][0]
+    results = resp.json().get("chart", {}).get("result") or []
+    if not results or not results[0].get("timestamp"):
+        raise ValueError(f"Sin barras intradía disponibles para {symbol} (range={period}).")
+
+    payload = results[0]
     timestamps = pd.to_datetime(payload["timestamp"], unit="s", utc=True)
     quote = payload["indicators"]["quote"][0]
     df = pd.DataFrame(quote, index=timestamps)
@@ -34,7 +38,8 @@ def fetch_market_data(
 ) -> pd.DataFrame:
     """Descarga y alinea series intradía de USD/PEN y Cobre con caché TTL y fallback."""
     os.makedirs("artifacts", exist_ok=True)
-    cache_path = f"artifacts/market_cache_{period}_{interval}.parquet"
+    effective_period = "5d" if period == "1d" else period
+    cache_path = f"artifacts/market_cache_{effective_period}_{interval}.parquet"
 
     if (
         os.path.exists(cache_path)
@@ -43,50 +48,61 @@ def fetch_market_data(
         return pd.read_parquet(cache_path)
 
     try:
-        raw = yf.download(
-            tickers=["PEN=X", "HG=F"],
-            period=period,
-            interval=interval,
-            group_by="ticker",
-            auto_adjust=False,
-            progress=False,
-            threads=False,
-        )
-        if raw.empty:
-            raise ValueError("Respuesta vacía desde yfinance.")
+        try:
+            raw = yf.download(
+                tickers=["PEN=X", "HG=F"],
+                period=effective_period,
+                interval=interval,
+                group_by="ticker",
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+            )
+            if raw.empty:
+                raise ValueError("Respuesta vacía desde yfinance.")
 
-        pen = raw["PEN=X"][["Close", "High", "Low"]].rename(
-            columns={"Close": "pen_close", "High": "pen_high", "Low": "pen_low"}
-        )
-        hg = raw["HG=F"][["Close"]].rename(columns={"Close": "hg_close"})
-    except (
-        yf.exceptions.YFException,
-        requests.RequestException,
-        KeyError,
-        ValueError,
-        TypeError,
-        RuntimeError,
-        OSError,
-    ):
-        time.sleep(2)
-        pen_raw = _fetch_chart_direct("PEN=X", period=period, interval=interval)
-        time.sleep(1)
-        hg_raw = _fetch_chart_direct("HG=F", period=period, interval=interval)
+            pen = raw["PEN=X"][["Close", "High", "Low"]].rename(
+                columns={"Close": "pen_close", "High": "pen_high", "Low": "pen_low"}
+            )
+            hg = raw["HG=F"][["Close"]].rename(columns={"Close": "hg_close"})
+            if pen.dropna(how="all").empty:
+                raise ValueError("Serie PEN=X vacía en yfinance.")
+        except (
+            yf.exceptions.YFException,
+            requests.RequestException,
+            KeyError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            OSError,
+        ):
+            time.sleep(2)
+            pen_raw = _fetch_chart_direct("PEN=X", period=effective_period, interval=interval)
+            time.sleep(1)
+            hg_raw = _fetch_chart_direct("HG=F", period=effective_period, interval=interval)
 
-        pen = pen_raw[["close", "high", "low"]].rename(
-            columns={"close": "pen_close", "high": "pen_high", "low": "pen_low"}
-        )
-        hg = hg_raw[["close"]].rename(columns={"close": "hg_close"})
+            pen = pen_raw[["close", "high", "low"]].rename(
+                columns={"close": "pen_close", "high": "pen_high", "low": "pen_low"}
+            )
+            hg = hg_raw[["close"]].rename(columns={"close": "hg_close"})
 
-    df = pen.join(hg, how="left")
-    df["hg_close"] = df["hg_close"].ffill()
-    if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC")
-    df.index = df.index.tz_convert("America/Lima")
-    df = df.dropna()
+        df = pen.join(hg, how="left")
+        df["hg_close"] = df["hg_close"].ffill()
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
+        df.index = df.index.tz_convert("America/Lima")
+        df = df.dropna()
 
-    df.to_parquet(cache_path)
-    return df
+        if df.empty:
+            raise ValueError("DataFrame alineado vacío tras eliminar nulos.")
+
+        df.to_parquet(cache_path)
+        return df
+
+    except Exception:
+        if os.path.exists(cache_path):
+            return pd.read_parquet(cache_path)
+        raise
 
 
 def build_features(df: pd.DataFrame, is_training: bool = True) -> pd.DataFrame:
